@@ -100,7 +100,11 @@ It asks a pitau archive, over its JSON-RPC (`eth_*` only), what it holds of ucl'
 every answer with ucl's own code against a ucl archive (a ucl node with the export endpoint, ideally
 the frozen archive kept after the halt). For every block from `--from` to `--to`:
 
-- every header field pitau answers equals ucl's, and pitau's header hashes to ucl's hash of the block
+- every header field pitau answers equals ucl's, and pitau's header hashes to ucl's hash of the block. The
+  committed seals in `extraData` are the exception: ucl's hash leaves them out and each ucl node keeps the quorum of
+  them it received, so pitau's copy (from the node that served the export) and another node's may hold different
+  seals for the same block. Everything else in `extraData` must be the same, and pitau's committed seals must be a
+  quorum of the block's own validators over ucl's hash
   under ucl's IBFT header hash (`CalculateHeaderHash`); the parent hash is ucl's hash of the block
   before. ucl's hash leaves out the mix hash, the nonce and the base fee, which is why the fields are
   compared one by one;
