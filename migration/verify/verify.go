@@ -678,12 +678,73 @@ func (v *verifier) headerFields(ctx context.Context, n uint64) error {
 			b = "0x0"
 		}
 
+		if field == "extraData" && !strings.EqualFold(a, b) {
+			hash, _ := p["hash"].(string)
+			v.extraData(n, hash, a, b)
+
+			continue
+		}
+
 		if !strings.EqualFold(a, b) && !sameHex(a, b) {
 			v.fail(n, "header", "%s: pitau %s, ucl %s", field, abbreviate(a), abbreviate(b))
 		}
 	}
 
 	return nil
+}
+
+// extraData compares block n's IBFT extra as pitau (a) and ucl (b) answer it, when the bytes differ. ucl's block hash
+// leaves the committed seals out (signer.FilterHeaderForHash), and each ucl node keeps the quorum of them it received:
+// two ucl nodes, and pitau's copy taken from one of them through a load balancer, can hold different committed seals
+// for the same block. So everything else of the extra must be the same (vanity, validators, proposer seal, parent
+// committed seals, round), and pitau's committed seals must be those of a quorum of the block's own validators over
+// ucl's hash, as ucl checks them.
+func (v *verifier) extraData(n uint64, hash, a, b string) {
+	pe, err := v.ibftExtra(n, a)
+	if err != nil {
+		v.fail(n, "header", "extraData on pitau: %v", err)
+
+		return
+	}
+
+	ue, err := v.ibftExtra(n, b)
+	if err != nil {
+		v.fail(n, "header", "extraData on ucl: %v", err)
+
+		return
+	}
+
+	if !bytes.Equal(withoutCommittedSeals(pe), withoutCommittedSeals(ue)) {
+		v.fail(n, "header", "extraData beyond the committed seals: pitau %s, ucl %s", abbreviate(a), abbreviate(b))
+
+		return
+	}
+
+	sealed := ibft.ProposalHash(types.StringToHash(hash), pe.RoundNumber)
+	quorum := 2*pe.Validators.Len()/3 + 1
+
+	if err := v.signer.VerifyCommittedSeals(sealed, pe.CommittedSeals, pe.Validators, quorum); err != nil {
+		v.fail(n, "header", "extraData: pitau's committed seals are not those of %d of the block's %d validators: %v",
+			quorum, pe.Validators.Len(), err)
+	}
+}
+
+// ibftExtra decodes block n's IBFT extra from its JSON-RPC extraData.
+func (v *verifier) ibftExtra(n uint64, extraData string) (*signer.IstanbulExtra, error) {
+	data, err := hex.DecodeHex(extraData)
+	if err != nil {
+		return nil, err
+	}
+
+	return v.signer.GetIBFTExtra(&types.Header{Number: n, ExtraData: data})
+}
+
+// withoutCommittedSeals is the extra's encoding with no committed seals.
+func withoutCommittedSeals(extra *signer.IstanbulExtra) []byte {
+	stripped := *extra
+	stripped.CommittedSeals = &signer.SerializedSeal{}
+
+	return stripped.MarshalRLPTo(nil)
 }
 
 // record is ucl's export record of block n, from the ucl archive.

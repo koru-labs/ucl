@@ -685,13 +685,21 @@ func TestMetricsOversizedWSFrameRejection(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(j.handleWs))
 	defer srv.Close()
 
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	oversized := fmt.Sprintf(`{"id":1,"jsonrpc":"2.0","method":"eth_blockNumber","params":[%q]}`,
+		strings.Repeat("x", 4096))
+
+	// The server rejects the frame from its header and closes the connection with
+	// the rest of it unread, which resets the connection. The client must hand the
+	// whole frame to the kernel in one write: with gorilla's default 4096-byte
+	// buffer it writes it in two, and the second can meet the reset.
+	dialer := *websocket.DefaultDialer
+	dialer.WriteBufferSize = 2 * len(oversized)
+
+	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
 	require.NoError(t, err)
 
 	defer conn.Close()
 
-	oversized := fmt.Sprintf(`{"id":1,"jsonrpc":"2.0","method":"eth_blockNumber","params":[%q]}`,
-		strings.Repeat("x", 4096))
 	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(oversized)))
 
 	// The server closes with 1009 rather than replying.
