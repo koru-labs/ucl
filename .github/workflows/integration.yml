@@ -28,7 +28,7 @@ jobs:
       build_profile: ${{ steps.trigger.outputs.build_profile }}
     steps:
       - id: trigger
-        uses: koru-labs/pipeline_main_gh_public/.github/actions/resolve-trigger@main
+        uses: koru-labs/pipeline_main/.github/actions/resolve-trigger@main
         with:
           event_name: ${{ github.event_name }}
 
@@ -44,7 +44,7 @@ jobs:
       build_profile: ${{ needs.resolve-trigger.outputs.build_profile }}
     steps:
       - id: rebase
-        uses: koru-labs/pipeline_main_gh_public/.github/actions/git-rebase@main
+        uses: koru-labs/pipeline_main/.github/actions/git-rebase@main
         with:
           event_name: ${{ github.event_name }}
           dispatch_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || '' }}
@@ -53,9 +53,11 @@ jobs:
     name: build-for-development
     needs: git-rebase
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: [gh-ubuntu-latest-x64, linux, x64]
+    env:
+      GITLAB_REVISION_GIT_TOKEN: ${{ secrets.GITLAB_REVISION_GIT_TOKEN }}
     steps:
-      - uses: koru-labs/pipeline_main_gh_public/.github/actions/build-and-publish-dev-golang@main
+      - uses: koru-labs/pipeline_main/.github/actions/build-and-publish-dev-golang@main
         with:
           artifact: ucl
           event_name: ${{ github.event_name }}
@@ -75,7 +77,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
-      - uses: koru-labs/pipeline_main_gh_public/.github/actions/build-golang@main
+      - uses: koru-labs/pipeline_main/.github/actions/build-golang@main
         with:
           artifact: ucl
           event_name: ${{ github.event_name }}
@@ -93,9 +95,11 @@ jobs:
     name: build-when-pr-merged
     needs: git-rebase
     if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true
-    runs-on: ubuntu-latest
+    runs-on: [gh-ubuntu-latest-x64, linux, x64]
+    env:
+      GITLAB_REVISION_GIT_TOKEN: ${{ secrets.GITLAB_REVISION_GIT_TOKEN }}
     steps:
-      - uses: koru-labs/pipeline_main_gh_public/.github/actions/build-and-publish-release-golang@main
+      - uses: koru-labs/pipeline_main/.github/actions/build-and-publish-release-golang@main
         with:
           artifact: ucl
           event_name: ${{ github.event_name }}
@@ -108,3 +112,20 @@ jobs:
           app_private_key: ${{ secrets.APP_PRIVATE_KEY }}
           gh_sa_artifacts_access_key_id: ${{ secrets.PIPELINE_GH_SA_ARTIFACTS_MAIN_ACCESS_KEY_ID }}
           gh_sa_artifacts_secret_access_key: ${{ secrets.PIPELINE_GH_SA_ARTIFACTS_MAIN_SECRET_ACCESS_KEY }}
+
+  trigger-gitlab-revision:
+    name: trigger-gitlab-revision
+    needs: [git-rebase, build-for-development, build-when-pr-merged]
+    if: |
+      always() && (
+        needs.build-for-development.result == 'success' ||
+        needs.build-when-pr-merged.result == 'success'
+      )
+    runs-on: [gh-ubuntu-latest-x64, linux, x64]
+    env:
+      GITLAB_REVISION_GIT_TOKEN: ${{ secrets.GITLAB_REVISION_GIT_TOKEN }}
+    steps:
+      - uses: koru-labs/pipeline_main/.github/actions/trigger-gitlab-revision@main
+        with:
+          revision_ref: ${{ needs.git-rebase.outputs.deploy_env_name }}
+

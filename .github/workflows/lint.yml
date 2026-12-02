@@ -1,10 +1,6 @@
 ---
 name: lint
 
-# Manual dispatch only. Linting on pull requests is handled by ci.yml, which calls
-# the reusable lint-golang.yml; keeping a pull_request trigger here as well would
-# lint every PR twice. This workflow remains for running the pipeline_main
-# lint-golang action against an arbitrary ref on demand.
 on:
   workflow_dispatch:
     inputs:
@@ -12,6 +8,8 @@ on:
         description: branch, tag, or SHA to build
         required: true
         default: main
+  pull_request:
+    types: [opened, synchronize]
 
 permissions:
   contents: read
@@ -21,10 +19,10 @@ permissions:
 jobs:
   resolve-trigger:
     name: resolve-trigger
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: koru-labs/pipeline_main_gh_public/.github/actions/resolve-trigger@main
+      - uses: koru-labs/pipeline_main/.github/actions/resolve-trigger@main
         with:
           event_name: ${{ github.event_name }}
 
@@ -37,7 +35,7 @@ jobs:
       source_branch: ${{ steps.rebase.outputs.source_branch }}
     steps:
       - id: rebase
-        uses: koru-labs/pipeline_main_gh_public/.github/actions/git-rebase@main
+        uses: koru-labs/pipeline_main/.github/actions/git-rebase@main
         with:
           event_name: ${{ github.event_name }}
           dispatch_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || '' }}
@@ -47,6 +45,6 @@ jobs:
     needs: git-rebase
     runs-on: ubuntu-latest
     steps:
-      - uses: koru-labs/pipeline_main_gh_public/.github/actions/lint-golang@main
+      - uses: koru-labs/pipeline_main/.github/actions/lint-golang@main
         with:
           source_ref: ${{ needs.git-rebase.outputs.source_ref }}
