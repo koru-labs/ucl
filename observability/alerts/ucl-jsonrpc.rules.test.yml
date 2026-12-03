@@ -1,0 +1,808 @@
+---
+# promtool unit tests for ucl-jsonrpc.rules.yml.
+#
+# Run with:  make check-alerts
+#
+# These cover the parts of the rules that break silently: the joins against the
+# config vectors, the traffic guards that keep low-volume methods from paging,
+# the histogram ratios, and the exact series names jsonrpc/metrics.go emits. A
+# rename on either side fails here rather than on call.
+
+rule_files:
+  - ucl-jsonrpc.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # Error classification and the traffic guard.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    name: internal errors page, client errors and trickle traffic do not
+    input_series:
+      # 10 req/s, of which 0.2/s fail internally: a 2% internal error ratio.
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_call"}'
+        values: '0+600x40'
+      - series: 'edge_json_rpc_request_errors{job="ucl",instance="n1:9090",method="eth_call",code="-32603"}'
+        values: '0+12x40'
+      # Reverts and bad input arrive as -32600 and must not count as faults:
+      # 60% of this method's calls fail this way and nothing fires.
+      - series: 'edge_json_rpc_request_errors{job="ucl",instance="n1:9090",method="eth_call",code="-32600"}'
+        values: '0+360x40'
+      # 0.05 req/s, every one an internal error. Below the 0.1/s guard.
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_getProof"}'
+        values: '0+3x40'
+      - series: 'edge_json_rpc_request_errors{job="ucl",instance="n1:9090",method="eth_getProof",code="-32603"}'
+        values: '0+3x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_requests:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_requests:rate5m{job="ucl",instance="n1:9090",method="eth_call"}'
+            value: 10
+          - labels: 'ucl:jsonrpc_requests:rate5m{job="ucl",instance="n1:9090",method="eth_getProof"}'
+            value: 0.05
+      - expr: ucl:jsonrpc_internal_errors:rate5m / ucl:jsonrpc_requests:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: '{job="ucl",instance="n1:9090",method="eth_call"}'
+            value: 2.0e-02
+          - labels: '{job="ucl",instance="n1:9090",method="eth_getProof"}'
+            value: 1
+      # -32600 is deliberately absent from every fault-class rule.
+      - expr: ucl:jsonrpc_client_errors:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_client_errors:rate5m{job="ucl",instance="n1:9090",method="eth_call"}'
+            value: 6
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCInternalErrorRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+              method: eth_call
+            exp_annotations:
+              summary: eth_call is returning internal errors on n1:9090
+              description: >-
+                eth_call has answered more than 1% of calls with -32603 for 10 minutes on
+                n1:9090 (2%). An internal error is a fault on this node, not bad input.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcinternalerrorratehigh
+      # 2% is over the warning threshold but under the critical one.
+      - eval_time: 20m
+        alertname: UCLRPCInternalErrorRateCritical
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # Latency, from real bucket series.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    name: fleet p99 is taken from buckets summed across nodes
+    input_series:
+      # eth_call on two nodes: every observation lands in (2.5s, 10s], so the
+      # fleet p99 interpolates to 9.925s.
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_call",le="2.5"}'
+        values: '0+0x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_call",le="10"}'
+        values: '0+60x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_call",le="30"}'
+        values: '0+60x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_call",le="+Inf"}'
+        values: '0+60x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n2:9090",method="eth_call",le="2.5"}'
+        values: '0+0x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n2:9090",method="eth_call",le="10"}'
+        values: '0+60x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n2:9090",method="eth_call",le="30"}'
+        values: '0+60x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n2:9090",method="eth_call",le="+Inf"}'
+        values: '0+60x40'
+      # eth_blockNumber stays in the first bucket, where a coarser floor would
+      # have hidden it.
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_blockNumber",le="0.0001"}'
+        values: '0+600x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_blockNumber",le="2.5"}'
+        values: '0+600x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_blockNumber",le="+Inf"}'
+        values: '0+600x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_request_duration_seconds:p99_5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_request_duration_seconds:p99_5m{job="ucl",method="eth_call"}'
+            value: 9.925
+          # 0.99 of the way into the first bucket. The trailing digit is what
+          # float arithmetic returns for 0.99 * 0.0001, not a typo.
+          - labels: 'ucl:jsonrpc_request_duration_seconds:p99_5m{job="ucl",method="eth_blockNumber"}'
+            value: 9.900000000000001e-05
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCLatencyP99High
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              method: eth_call
+            exp_annotations:
+              summary: fleet p99 for eth_call is 9.925s
+              description: >-
+                eth_call has had a fleet p99 above 2.5s for 10 minutes. The request
+                timeout is 30s, so this is on the way to clients giving up.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpclatencyp99high
+
+  - interval: 1m
+    name: calls creeping toward the request timeout
+    input_series:
+      # 10 of every 80 eth_getLogs calls take longer than 10s. Both counts are
+      # exact binary fractions, so the ratio is 0.125 and not 0.125 plus dust.
+      - series: 'edge_json_rpc_request_duration_seconds_count{job="ucl",instance="n1:9090",method="eth_getLogs"}'
+        values: '0+80x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_getLogs",le="10"}'
+        values: '0+70x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_getLogs",le="30"}'
+        values: '0+80x40'
+      - series: 'edge_json_rpc_request_duration_seconds_bucket{job="ucl",instance="n1:9090",method="eth_getLogs",le="+Inf"}'
+        values: '0+80x40'
+    # No promql_expr_test for the ratio itself: 1 - 70/80 over two rate()
+    # results lands a few bits under 0.125, and pinning that literal would
+    # make the suite hostage to evaluation order. The alert test below covers
+    # the threshold and the rendered 12.5%.
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCRequestsNearTimeout
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              method: eth_getLogs
+            exp_annotations:
+              summary: 12.5% of eth_getLogs calls take over 10s
+              description: >-
+                More than 1% of eth_getLogs calls have taken over 10 seconds for 10
+                minutes, against a 30s request timeout.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcrequestsneartimeout
+
+  - interval: 1m
+    name: oversized responses are read from the 2 MiB bucket
+    input_series:
+      # le="2.097152e+06" is how client_golang writes the 2 MiB bucket bound:
+      # strconv.FormatFloat(2097152, 'g', -1, 64) switches to exponent form at
+      # seven digits, so le="2097152" would match nothing.
+      - series: 'edge_json_rpc_request_response_size_bytes_count{job="ucl",instance="n1:9090",method="eth_getLogs"}'
+        values: '0+80x40'
+      - series: 'edge_json_rpc_request_response_size_bytes_bucket{job="ucl",instance="n1:9090",method="eth_getLogs",le="2.097152e+06"}'
+        values: '0+70x40'
+      - series: 'edge_json_rpc_request_response_size_bytes_bucket{job="ucl",instance="n1:9090",method="eth_getLogs",le="1.6777216e+07"}'
+        values: '0+80x40'
+      - series: 'edge_json_rpc_request_response_size_bytes_bucket{job="ucl",instance="n1:9090",method="eth_getLogs",le="+Inf"}'
+        values: '0+80x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: UCLRPCLargeResponses
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              component: jsonrpc
+              job: ucl
+              method: eth_getLogs
+            exp_annotations:
+              summary: 12.5% of eth_getLogs responses exceed 2 MiB
+              description: >-
+                eth_getLogs has been returning responses over 2 MiB for 15 minutes.
+                Marshalling is where a large response burns its time, and the cap is 25
+                MiB, past which calls fail as response_too_large.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpclargeresponses
+
+  # ---------------------------------------------------------------------------
+  # Capacity: the joins against the config vectors.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    name: websocket and filter utilization join against the configured limits
+    input_series:
+      # 900 of 1024 connections, 88%.
+      - series: 'edge_json_rpc_ws_connections{job="ucl",instance="n1:9090"}'
+        values: '900x40'
+      # 400 of 1024, well clear.
+      - series: 'edge_json_rpc_ws_connections{job="ucl",instance="n2:9090"}'
+        values: '400x40'
+      # 9000 of 10000 filters, 90%.
+      - series: 'edge_json_rpc_filters_live{job="ucl",instance="n1:9090"}'
+        values: '9000x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_ws_connections:utilization
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_ws_connections:utilization{job="ucl",instance="n1:9090"}'
+            value: 0.87890625
+          - labels: 'ucl:jsonrpc_ws_connections:utilization{job="ucl",instance="n2:9090"}'
+            value: 0.390625
+      - expr: ucl:jsonrpc_filters_live:utilization
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_filters_live:utilization{job="ucl",instance="n1:9090"}'
+            value: 0.9
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCWSConnectionsNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 is at 87.89% of its websocket limit
+              description: >-
+                Open websocket connections on n1:9090 have been above 80% of the
+                configured maximum for 10 minutes. At the cap, new connections are
+                refused with a 503 before the upgrade.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwsconnectionsnearlimit
+      # 87.89% is short of the critical 95%.
+      - eval_time: 20m
+        alertname: UCLRPCWSConnectionsAtLimit
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: UCLRPCFiltersNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 holds 90% of its filter limit
+              description: >-
+                Live filters and subscriptions on n1:9090 have been above 80% of the
+                node-wide limit for 10 minutes. At the cap, eth_subscribe and
+                eth_newFilter start failing.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcfiltersnearlimit
+
+  # ---------------------------------------------------------------------------
+  # Rejections, by class.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    name: capacity rejections page and client rejections do not
+    input_series:
+      # 0.2/s of websocket connection refusals.
+      - series: 'edge_json_rpc_rejected{job="ucl",instance="n1:9090",reason="ws_connection_limit"}'
+        values: '0+12x40'
+      # 5/s of junk: over the capacity thresholds, but it is a client class and
+      # only crosses its own alert at 20/s.
+      - series: 'edge_json_rpc_rejected{job="ucl",instance="n1:9090",reason="malformed_request"}'
+        values: '0+300x40'
+      # 2/s of requests with a verb the server does not serve. Same class: the
+      # caller sent something this node will not accept.
+      - series: 'edge_json_rpc_rejected{job="ucl",instance="n1:9090",reason="http_method_not_allowed"}'
+        values: '0+120x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_rejected_capacity:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_rejected_capacity:rate5m{job="ucl",instance="n1:9090",reason="ws_connection_limit"}'
+            value: 0.2
+      - expr: ucl:jsonrpc_rejected_client:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_rejected_client:rate5m{job="ucl",instance="n1:9090",reason="malformed_request"}'
+            value: 5
+          - labels: 'ucl:jsonrpc_rejected_client:rate5m{job="ucl",instance="n1:9090",reason="http_method_not_allowed"}'
+            value: 2
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCCapacityRejections
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+              reason: ws_connection_limit
+            exp_annotations:
+              summary: 'n1:9090 is rejecting calls: ws_connection_limit'
+              description: >-
+                n1:9090 has turned away ws_connection_limit calls at 0.20/s for 10
+                minutes. A configured limit is the binding constraint; raise it or shed
+                load upstream.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccapacityrejections
+      - eval_time: 20m
+        alertname: UCLRPCCapacityRejectionsCritical
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: UCLRPCClientRejectionSpike
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # Availability and wedged handlers.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    name: a wedged handler shows as depth without traffic
+    input_series:
+      # Two calls in flight that never finish, and the call counter flat.
+      - series: 'edge_json_rpc_request_in_flight{job="ucl",instance="n1:9090",method="debug_traceBlock"}'
+        values: '2x40'
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="debug_traceBlock"}'
+        values: '7x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: UCLRPCInFlightStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 has 2 calls in flight and no traffic
+              description: >-
+                n1:9090 reports in-flight requests but has served nothing for 15 minutes,
+                far past the 30s request timeout and the 5s debug tracer timeout. A
+                handler is wedged, or the gauge is.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcinflightstuck
+      # Depth alone is not a problem: 2 is far below the threshold.
+      - eval_time: 25m
+        alertname: UCLRPCInFlightHigh
+        exp_alerts: []
+
+  - interval: 1m
+    name: in-flight depth is compared against the configured threshold
+    input_series:
+      # 300 in flight across two methods, past the 256 threshold, with traffic
+      # still flowing so this is depth rather than a wedged handler.
+      - series: 'edge_json_rpc_request_in_flight{job="ucl",instance="n1:9090",method="eth_call"}'
+        values: '200x40'
+      - series: 'edge_json_rpc_request_in_flight{job="ucl",instance="n1:9090",method="eth_getLogs"}'
+        values: '100x40'
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_call"}'
+        values: '0+600x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCInFlightHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 has 300 calls in flight
+              description: >-
+                In-flight depth on n1:9090 has stayed above the configured threshold for
+                10 minutes. The HTTP side has no concurrency cap, so depth is the only
+                warning before the node runs out of memory or sockets.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcinflighthigh
+      - eval_time: 20m
+        alertname: UCLRPCInFlightStuck
+        exp_alerts: []
+
+  - interval: 1m
+    name: filters that only climb are a leak
+    input_series:
+      # 6000 of 10000 filters, rising 10 a minute and never released.
+      - series: 'edge_json_rpc_filters_live{job="ucl",instance="n1:9090"}'
+        values: '6000+10x200'
+    alert_rule_test:
+      - eval_time: 180m
+        alertname: UCLRPCFilterLeak
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: live filters on n1:9090 only grow
+              description: >-
+                The live filter count on n1:9090 has risen without falling for 2 hours and
+                is past half the limit. Either subscriptions are not being released on
+                disconnect, or one client is installing filters in a loop.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcfilterleak
+
+  - interval: 1m
+    name: a scraped node exporting no rpc series is caught
+    input_series:
+      # n1 serves traffic, n2 is up but exports nothing from the RPC server.
+      - series: 'up{job="ucl",instance="n1:9090"}'
+        values: '1x60'
+      - series: 'up{job="ucl",instance="n2:9090"}'
+        values: '1x60'
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_call"}'
+        values: '0+600x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: UCLRPCMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n2:9090
+            exp_annotations:
+              summary: ucl node n2:9090 exports no JSON-RPC metrics
+              description: >-
+                n2:9090 is scraped but has no edge_json_rpc_request_total series after 30
+                minutes, so it has either served no RPC call since boot or is not serving
+                RPC at all.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcmetricsmissing
+      - eval_time: 45m
+        alertname: UCLRPCNoTraffic
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: UCLRPCTargetDown
+        exp_alerts: []
+
+  - interval: 1m
+    name: a fleet that is up and serving nothing
+    input_series:
+      - series: 'up{job="ucl",instance="n1:9090"}'
+        values: '1x40'
+      # The counter exists, so the node served calls at some point and stopped.
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_call"}'
+        values: '4200x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: UCLRPCNoTraffic
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: jsonrpc
+            exp_annotations:
+              summary: the ucl fleet is serving no JSON-RPC traffic
+              description: >-
+                No node has served a JSON-RPC call in 15 minutes while at least one is up.
+                Either nothing is reaching the fleet or every node is refusing traffic.
+                Expected during a migration cutover, when /health turns 503 and the load
+                balancer drains the fleet on purpose; silence it then.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcnotraffic
+
+  - interval: 1m
+    name: a node that stops being scraped
+    input_series:
+      - series: 'up{job="ucl",instance="n1:9090"}'
+        values: '1x5 0x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: ucl node n1:9090 is not being scraped
+              description: >-
+                Prometheus has not scraped n1:9090 for 5 minutes. Every other RPC alert is
+                blind on this node until it comes back.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpctargetdown
+
+  # ---------------------------------------------------------------------------
+  # Halt and health.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    name: a node that halts alone is an incident
+    input_series:
+      # n1 halts at minute 5 and stays halted; n2 keeps serving.
+      - series: 'edge_json_rpc_unhealthy{job="ucl",instance="n1:9090"}'
+        values: '0x5 1x40'
+      - series: 'edge_json_rpc_unhealthy{job="ucl",instance="n2:9090"}'
+        values: '0x45'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCNodeUnhealthy
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: ucl node n1:9090 is answering /health with 503
+              description: >-
+                n1:9090 reports itself unhealthy while other nodes in the job are still
+                serving, so the load balancer has drained this one alone. It has halted
+                for the migration ahead of the fleet, or its halt rule cannot be
+                evaluated.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcnodeunhealthy
+      # One node is not the fleet.
+      - eval_time: 20m
+        alertname: UCLRPCFleetHalted
+        exp_alerts: []
+
+  - interval: 1m
+    name: a fleet that halts together is the cutover
+    input_series:
+      - series: 'edge_json_rpc_unhealthy{job="ucl",instance="n1:9090"}'
+        values: '1x40'
+      - series: 'edge_json_rpc_unhealthy{job="ucl",instance="n2:9090"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCFleetHalted
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              component: jsonrpc
+              job: ucl
+            exp_annotations:
+              summary: every ucl node in ucl has halted
+              description: >-
+                No node in ucl is answering /health with a 200, so the whole fleet has
+                halted for the migration to pitau and the load balancer has drained it.
+                Expected at the cutover; confirm pitau is serving, and expect
+                UCLRPCNoTraffic alongside this.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcfleethalted
+      # Nothing is anomalous relative to the rest of the fleet, so the per-node
+      # alert stays quiet and only the informational one fires.
+      - eval_time: 20m
+        alertname: UCLRPCNodeUnhealthy
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # Websockets.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    name: slow peers are evicted, ordinary disconnect churn is not an alert
+    input_series:
+      # 0.2/s of evictions, each taking one subscription with it.
+      - series: 'edge_json_rpc_ws_evictions{job="ucl",instance="n1:9090"}'
+        values: '0+12x40'
+      - series: 'edge_json_rpc_ws_subscriptions_dropped{job="ucl",instance="n1:9090",cause="queue_overflow"}'
+        values: '0+12x40'
+      # 1/s of clients disconnecting normally: well under the churn threshold.
+      - series: 'edge_json_rpc_ws_subscriptions_dropped{job="ucl",instance="n1:9090",cause="peer_gone"}'
+        values: '0+60x40'
+      # 0.5/s of handshakes that never became websockets.
+      - series: 'edge_json_rpc_ws_upgrade_failed{job="ucl",instance="n1:9090"}'
+        values: '0+30x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_ws_subscriptions_dropped:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_ws_subscriptions_dropped:rate5m{job="ucl",instance="n1:9090",cause="peer_gone"}'
+            value: 1
+          - labels: 'ucl:jsonrpc_ws_subscriptions_dropped:rate5m{job="ucl",instance="n1:9090",cause="queue_overflow"}'
+            value: 0.2
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCWSPeersEvicted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 is evicting websocket peers at 0.20/s
+              description: >-
+                Peers on n1:9090 are not draining their sockets fast enough and are being
+                dropped with their subscriptions. Either one client cannot keep up with a
+                log subscription, or the node is producing updates faster than the
+                256-frame per-connection queue can absorb.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwspeersevicted
+      - eval_time: 20m
+        alertname: UCLRPCWSUpgradeFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 is failing websocket upgrades at 0.50/s
+              description: >-
+                Requests to /ws on n1:9090 are not completing the handshake. A proxy
+                stripping Connection and Upgrade headers is the usual cause; so is a
+                client speaking plain HTTP to the websocket path.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwsupgradefailures
+      # 1/s of disconnects is normal churn, not the 5/s this watches for.
+      - eval_time: 20m
+        alertname: UCLRPCWSSubscriptionChurnHigh
+        exp_alerts: []
+
+  - interval: 1m
+    name: websockets stop while http keeps serving
+    input_series:
+      # 10 req/s over HTTP throughout.
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_call",transport="http"}'
+        values: '0+600x45'
+      # Websocket traffic stops at minute 5, and the counter stays where it was:
+      # the series still exists, which is what lets this be told apart from a
+      # node that has never served a websocket call.
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_subscribe",transport="ws"}'
+        values: '0+60x5 300x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_requests_by_transport:rate5m
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_requests_by_transport:rate5m{job="ucl",transport="http"}'
+            value: 10
+          - labels: 'ucl:jsonrpc_requests_by_transport:rate5m{job="ucl",transport="ws"}'
+            value: 0
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: UCLRPCWebsocketTrafficStopped
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: jsonrpc
+              job: ucl
+              transport: ws
+            exp_annotations:
+              summary: the ucl fleet is serving no websocket traffic while HTTP is fine
+              description: >-
+                No websocket call has been served in 15 minutes while HTTP is still
+                carrying over 1 req/s, so the websocket path is broken rather than the
+                fleet being idle. Check /ws through the load balancer: an upgrade that the
+                proxy refuses never reaches a node and shows up here as silence.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwebsockettrafficstopped
+      # The fleet is serving, so the transport-blind traffic alert stays quiet.
+      - eval_time: 30m
+        alertname: UCLRPCNoTraffic
+        exp_alerts: []
+
+  - interval: 1m
+    name: websocket faults are separable from http faults
+    input_series:
+      # Both transports carry 10 req/s of the same method.
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_call",transport="ws"}'
+        values: '0+600x40'
+      - series: 'edge_json_rpc_request_total{job="ucl",instance="n1:9090",method="eth_call",transport="http"}'
+        values: '0+600x40'
+      # 3% of the websocket calls fail internally, against 1% over HTTP.
+      - series: 'edge_json_rpc_request_errors{job="ucl",instance="n1:9090",method="eth_call",code="-32603",transport="ws"}'
+        values: '0+18x40'
+      - series: 'edge_json_rpc_request_errors{job="ucl",instance="n1:9090",method="eth_call",code="-32603",transport="http"}'
+        values: '0+6x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_faults_by_transport:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_faults_by_transport:rate5m{job="ucl",transport="http"}'
+            value: 0.1
+          - labels: 'ucl:jsonrpc_faults_by_transport:rate5m{job="ucl",transport="ws"}'
+            value: 0.3
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCWebsocketFaultRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              transport: ws
+            exp_annotations:
+              summary: 3% of websocket calls are failing on ucl
+              description: >-
+                More than 2% of calls arriving over websockets have ended in -32603 or
+                -32000 for 10 minutes. Compare with the same ratio for transport="http":
+                if HTTP is clean, the fault is in the websocket path rather than in the
+                methods being called.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwebsocketfaultratehigh
+
+  # ---------------------------------------------------------------------------
+  # Internals that used to be visible only once they started refusing work.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    name: debug trace permits are compared against the configured limit
+    input_series:
+      # 28 of 32 permits held.
+      - series: 'edge_json_rpc_debug_in_flight{job="ucl",instance="n1:9090"}'
+        values: '28x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_debug_in_flight:utilization
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_debug_in_flight:utilization{job="ucl",instance="n1:9090"}'
+            value: 0.875
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: UCLRPCDebugThrottleNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 holds 87.5% of its debug trace permits
+              description: >-
+                Debug tracing on n1:9090 has been running at over 80% of
+                --concurrent-requests-debug for 10 minutes. At the cap, calls wait for a
+                permit and then fail as debug_concurrency_limit, so this is the warning
+                before that starts.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcdebugthrottlenearlimit
+      # Nothing has been refused yet, which is the point of the gauge.
+      - eval_time: 20m
+        alertname: UCLRPCCapacityRejections
+        exp_alerts: []
+
+  - interval: 1m
+    name: the cache hit ratio ignores blocks too small to cache
+    input_series:
+      # 0.5/s of hits against 1.5/s of misses: a 25% hit rate.
+      - series: 'edge_json_rpc_cache_block_lookups{job="ucl",instance="n1:9090",result="hit"}'
+        values: '0+30x40'
+      - series: 'edge_json_rpc_cache_block_lookups{job="ucl",instance="n1:9090",result="miss"}'
+        values: '0+90x40'
+      # 10/s of blocks the cache never stores. If these counted, the ratio would
+      # read 4% and would be a measure of how full the chain's blocks are.
+      - series: 'edge_json_rpc_cache_block_lookups{job="ucl",instance="n1:9090",result="uncacheable"}'
+        values: '0+600x40'
+      # 0.1/s of blocks whose receipts do not match them.
+      - series: 'edge_json_rpc_cache_block_lookups{job="ucl",instance="n1:9090",result="error"}'
+        values: '0+6x40'
+    promql_expr_test:
+      - expr: ucl:jsonrpc_cache_hits:ratio5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_cache_hits:ratio5m{job="ucl",instance="n1:9090"}'
+            value: 0.25
+      - expr: ucl:jsonrpc_cache_lookups:rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ucl:jsonrpc_cache_lookups:rate5m{job="ucl",instance="n1:9090"}'
+            value: 2
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: UCLRPCCacheHitRateLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: block cache on n1:9090 is hitting 25% of lookups
+              description: >-
+                Fewer than half the cacheable block lookups on n1:9090 are being served
+                from the cache. Every miss reloads the block and its receipts from
+                storage, which is latency on eth_getTransactionReceipt that no other alert
+                attributes to the cache. Either the TTL is too short for the query pattern
+                or the capacity is too small for the range being queried.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccachehitratelow
+      - eval_time: 30m
+        alertname: UCLRPCCacheReceiptErrors
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 cannot match receipts to blocks
+              description: >-
+                Block-cache lookups on n1:9090 are failing because the receipts could not
+                be loaded or do not match the block's transactions. This is storage
+                inconsistency, not a cache fault, and it fails every receipt and log query
+                that touches the affected blocks.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccachereceipterrors
+
+  - interval: 1m
+    name: browser clients failing on an origin the node does not allow
+    input_series:
+      # 0.5/s of requests carrying an Origin that is not in the allowlist.
+      - series: 'edge_json_rpc_cors_origin_denied{job="ucl",instance="n1:9090"}'
+        values: '0+30x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: UCLRPCCORSOriginDenied
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              component: jsonrpc
+              job: ucl
+              instance: n1:9090
+            exp_annotations:
+              summary: n1:9090 is answering 0.50/s of requests from origins it does not allow
+              description: >-
+                Browser clients are reaching n1:9090 with an Origin that is not in
+                --access-control-allow-origins, so they will discard the responses. Zero
+                unless that flag was narrowed from its "*" default: either the allowlist
+                is missing an origin or something is calling the endpoint from a page it
+                should not.
+              runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccorsorigindenied

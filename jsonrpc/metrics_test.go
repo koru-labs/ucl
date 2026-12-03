@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -73,6 +74,18 @@ func methodLabel(method string) metrics.Label {
 
 func reasonLabel(reason string) metrics.Label {
 	return metrics.Label{Name: labelReason, Value: reason}
+}
+
+func transportLabel(transport string) metrics.Label {
+	return metrics.Label{Name: labelTransport, Value: transport}
+}
+
+func causeLabel(cause string) metrics.Label {
+	return metrics.Label{Name: labelCause, Value: cause}
+}
+
+func resultLabel(result string) metrics.Label {
+	return metrics.Label{Name: labelResult, Value: result}
 }
 
 // snapshot is the sink's contents, merged across intervals. The caller must not
@@ -256,8 +269,8 @@ func TestMetricsDispatchedRequest(t *testing.T) {
 	durCount1, _ := histogram(t, durationMetric, method)
 	sizeCount1, sizeSum1 := histogram(t, sizeMetric, method)
 
-	calls, ok := snap.counters[metricKey(keyRequests, label)]
-	require.True(t, ok, "expected a call counter labelled with the method")
+	calls, ok := snap.counters[metricKey(keyRequests, label, transportLabel(transportHTTP))]
+	require.True(t, ok, "expected a call counter labelled with the method and transport")
 	require.NotNil(t, calls.AggregateSample)
 	require.Equal(t, 1, calls.Count)
 
@@ -277,7 +290,8 @@ func TestMetricsDispatchedRequest(t *testing.T) {
 	require.True(t, ok, "expected an in-flight gauge labelled with the method")
 	require.Equal(t, float32(0), inFlight.Value)
 
-	_, errored := snap.counters[metricKey(keyRequestErrors, label, metrics.Label{Name: labelCode, Value: "-32600"})]
+	_, errored := snap.counters[metricKey(keyRequestErrors, label,
+		metrics.Label{Name: labelCode, Value: "-32600"}, transportLabel(transportHTTP))]
 	require.False(t, errored, "a successful call must not count an error")
 }
 
@@ -317,7 +331,8 @@ func TestMetricsConcurrentCallsAccumulate(t *testing.T) {
 
 	durCount1, _ := histogram(t, durationMetric, method)
 
-	require.Equal(t, float64(calls), sum(snap.counters, metricKey(keyRequests, label)))
+	require.Equal(t, float64(calls),
+		sum(snap.counters, metricKey(keyRequests, label, transportLabel(transportHTTP))))
 	require.Equal(t, durCount0+uint64(calls), durCount1, "every concurrent call must be observed")
 	require.Equal(t, float32(0), snap.gauges[metricKey(keyRequestsInFlight, label)].Value)
 }
@@ -338,7 +353,8 @@ func TestMetricsRequestError(t *testing.T) {
 	snap := readSink(t, sink)
 
 	errs, ok := snap.counters[metricKey(keyRequestErrors,
-		methodLabel(method), metrics.Label{Name: labelCode, Value: "-32602"})]
+		methodLabel(method), metrics.Label{Name: labelCode, Value: "-32602"},
+		transportLabel(transportHTTP))]
 	require.True(t, ok, "expected an error counter labelled with the method and code")
 	require.Equal(t, 1, errs.Count)
 }
@@ -755,4 +771,413 @@ func TestMetricsFilterLimitRejection(t *testing.T) {
 	snap := readSink(t, sink)
 
 	require.Equal(t, 1, count(snap.counters, metricKey(keyRejected, reasonLabel(rejectFilterLimit))))
+}
+
+// histogramHasLabel reports whether any child of the named histogram carries
+// the given label. It is the guard on the series budget for the transport
+// label: a histogram child is a series per bucket, so a label added there costs
+// an order of magnitude more than the same label on a counter.
+func histogramHasLabel(tb testing.TB, name, label string) bool {
+	tb.Helper()
+
+	fams, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(tb, err)
+
+	for _, f := range fams {
+		if f.GetName() != name {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == label {
+					return true
+				}
+			}
+		}
+	}
+
+	return false
+}
+
+// TestMetricsTransportLabel checks the same method called over both transports
+// is counted apart, which is what makes "websockets are failing while HTTP is
+// fine" a question the metrics can answer.
+func TestMetricsTransportLabel(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	d := newTestDispatcher(t, hclog.NewNullLogger(), newMockStore(), &dispatcherParams{})
+
+	const (
+		method = "eth_blockNumber"
+		body   = `{"id":1,"jsonrpc":"2.0","method":"` + method + `","params":[]}`
+	)
+
+	_, err := d.Handle(context.Background(), []byte(body))
+	require.NoError(t, err)
+
+	_, err = d.HandleWs([]byte(body), nil)
+	require.NoError(t, err)
+
+	snap := readSink(t, sink)
+	label := methodLabel(method)
+
+	require.Equal(t, 1, count(snap.counters, metricKey(keyRequests, label, transportLabel(transportHTTP))))
+	require.Equal(t, 1, count(snap.counters, metricKey(keyRequests, label, transportLabel(transportWS))))
+
+	// Depth is not split: one series per method, whichever way the work arrived.
+	_, ok := snap.gauges[metricKey(keyRequestsInFlight, label)]
+	require.True(t, ok, "the in-flight gauge must keep its one series per method")
+
+	// Neither are the histograms, which is where the label would have cost a
+	// series per bucket per method.
+	require.False(t, histogramHasLabel(t, durationMetric, labelTransport),
+		"the latency histogram must not be split by transport")
+	require.False(t, histogramHasLabel(t, sizeMetric, labelTransport),
+		"the response-size histogram must not be split by transport")
+}
+
+// TestMetricsTransportLabelOnErrors checks a failure carries the transport it
+// arrived on, so an error ratio can be taken per transport.
+func TestMetricsTransportLabelOnErrors(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	d := newTestDispatcher(t, hclog.NewNullLogger(), newMockStore(), &dispatcherParams{})
+
+	const method = "eth_getBlockByNumber"
+
+	_, err := d.HandleWs(
+		[]byte(`{"id":1,"jsonrpc":"2.0","method":"`+method+`","params":["not-a-block"]}`), nil)
+	require.NoError(t, err)
+
+	snap := readSink(t, sink)
+
+	require.Equal(t, 1, count(snap.counters, metricKey(keyRequestErrors, methodLabel(method),
+		metrics.Label{Name: labelCode, Value: "-32602"}, transportLabel(transportWS))))
+}
+
+// TestMetricsHealthGauge covers the signal a blackbox probe was the only way to
+// see: 1 once the node has halted, 0 while it serves.
+func TestMetricsHealthGauge(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	var health error
+
+	ask := func(method string) int {
+		w := httptest.NewRecorder()
+		healthHandler(func() error { return health })(w, httptest.NewRequest(method, "/health", nil))
+
+		return w.Code
+	}
+
+	require.Equal(t, http.StatusOK, ask(http.MethodGet))
+	require.Equal(t, float32(0), readSink(t, sink).gauges[metricKey(keyUnhealthy)].Value)
+
+	health = errors.New("ucl has halted for the migration to pitau: no block after the cutover block 5")
+
+	require.Equal(t, http.StatusServiceUnavailable, ask(http.MethodGet))
+	require.Equal(t, float32(1), readSink(t, sink).gauges[metricKey(keyUnhealthy)].Value,
+		"the halt must be published as 1, which is what the alert reads")
+
+	// A verb /health does not serve is the prober's fault, not the node's: it
+	// is counted as a rejection and must not move the gauge.
+	require.Equal(t, http.StatusMethodNotAllowed, ask(http.MethodPost))
+
+	snap := readSink(t, sink)
+
+	require.Equal(t, 1, count(snap.counters, metricKey(keyRejected, reasonLabel(rejectHTTPMethod))))
+	require.Equal(t, float32(1), snap.gauges[metricKey(keyUnhealthy)].Value)
+}
+
+// TestMetricsHealthGaugeIsPublishedAtStartup checks the series exists before
+// anything has probed /health. An alert cannot fire on a series that was never
+// published, and a halt is exactly when the fleet is drained and nothing is
+// asking this node anything.
+func TestMetricsHealthGaugeIsPublishedAtStartup(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	// No check configured: healthy, published once, and no ticker started.
+	startHealthGauge(nil)
+
+	gauge, ok := readSink(t, sink).gauges[metricKey(keyUnhealthy)]
+	require.True(t, ok, "the health gauge must exist before the first probe")
+	require.Equal(t, float32(0), gauge.Value)
+}
+
+// TestMetricsHealthGaugeRefreshesWithoutProbes checks the refresh loop carries a
+// halt that happens while nothing is probing /health.
+func TestMetricsHealthGaugeRefreshesWithoutProbes(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	halted := make(chan struct{})
+	stop := make(chan struct{})
+
+	t.Cleanup(func() { close(stop) })
+
+	check := func() error {
+		select {
+		case <-halted:
+			return errors.New("halted")
+		default:
+			return nil
+		}
+	}
+
+	go refreshHealthGauge(check, time.Millisecond, stop)
+
+	require.Eventually(t, func() bool {
+		return readSink(t, sink).gauges[metricKey(keyUnhealthy)].Value == 0
+	}, 5*time.Second, time.Millisecond, "a healthy node was never published")
+
+	close(halted)
+
+	require.Eventually(t, func() bool {
+		return readSink(t, sink).gauges[metricKey(keyUnhealthy)].Value == 1
+	}, 5*time.Second, time.Millisecond, "the halt never reached the gauge")
+}
+
+// TestMetricsWSSubscriptionsDroppedOnDisconnect covers the read loop's teardown
+// path, which until now left only a log line.
+func TestMetricsWSSubscriptionsDroppedOnDisconnect(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	m := NewFilterManager(hclog.NewNullLogger(), newMockStore(), 0, FilterLimits{})
+
+	go m.Run()
+
+	defer m.Close()
+
+	conn := &mockWsConn{}
+
+	for i := 0; i < 3; i++ {
+		_, err := m.NewBlockFilter(conn)
+		require.NoError(t, err)
+	}
+
+	m.RemoveFilterByWs(conn)
+
+	dropped := readSink(t, sink).counters[metricKey(keyWSSubsDropped, causeLabel(causePeerGone))]
+	require.NotNil(t, dropped.AggregateSample)
+
+	// One call carrying three, so a connection that took a whole fan of
+	// subscriptions with it is counted for all of them.
+	require.Equal(t, 1, dropped.Count)
+	require.Equal(t, float64(3), dropped.Sum)
+
+	// Nothing is left to drop, so tearing the same connection down again counts
+	// nothing: the count follows removals, not intentions.
+	m.RemoveFilterByWs(conn)
+	require.Equal(t, float64(3),
+		sum(readSink(t, sink).counters, metricKey(keyWSSubsDropped, causeLabel(causePeerGone))))
+}
+
+// TestMetricsWSEvictionOnQueueOverflow covers the other cause: a peer still
+// connected but not reading, which is the one an operator can do something
+// about and the one that was hardest to see.
+func TestMetricsWSEvictionOnQueueOverflow(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	store := newMockStore()
+	m := NewFilterManager(hclog.NewNullLogger(), store, 1000, FilterLimits{})
+
+	t.Cleanup(m.Close)
+
+	go m.Run()
+
+	stalled := &mockWsConn{
+		WriteMessageFn: func(int, []byte) error { return errWSWriteQueueFull },
+	}
+
+	id, err := m.NewBlockFilter(stalled)
+	require.NoError(t, err)
+
+	store.emitEvent(newBlockEvent("1"))
+
+	waitFor(t, 5*time.Second, "the stalled peer's filter was never removed", func() bool {
+		return !m.Exists(id)
+	})
+
+	snap := readSink(t, sink)
+
+	require.Equal(t, float64(1),
+		sum(snap.counters, metricKey(keyWSSubsDropped, causeLabel(causeQueueOverflow))))
+	require.Zero(t, count(snap.counters, metricKey(keyWSSubsDropped, causeLabel(causePeerGone))),
+		"a peer that is connected but not reading is not a peer that has gone")
+	require.Equal(t, 1, count(snap.counters, metricKey(keyWSEvictions)))
+}
+
+// TestMetricsWSUpgradeFailure checks a /ws request that never becomes a
+// websocket is counted. It takes a connection slot on the way in, so without
+// this it looks like idle capacity rather than like a client that cannot
+// connect at all.
+func TestMetricsWSUpgradeFailure(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	j := &JSONRPC{logger: hclog.NewNullLogger(), config: &Config{}}
+
+	srv := httptest.NewServer(http.HandlerFunc(j.handleWs))
+	defer srv.Close()
+
+	// A plain GET carries none of the upgrade headers, so the handshake fails.
+	res, err := http.Get(srv.URL)
+	require.NoError(t, err)
+
+	defer res.Body.Close()
+
+	require.Equal(t, http.StatusBadRequest, res.StatusCode)
+
+	// The handshake answer is written before the counter is touched, so the
+	// client can see the 400 first.
+	require.Eventually(t, func() bool {
+		return count(readSink(t, sink).counters, metricKey(keyWSUpgradeFailed)) == 1
+	}, 5*time.Second, 10*time.Millisecond, "the failed upgrade was never counted")
+}
+
+// TestMetricsDebugThrottleDepth checks the depth is published while permits are
+// held, which is the warning that used to be missing: the rejection counter
+// only moves once the limit has already been reached.
+func TestMetricsDebugThrottleDepth(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	th := NewThrottling(2, time.Second)
+
+	release := make(chan struct{})
+	admitted := make(chan struct{})
+
+	go func() {
+		_, _ = th.AttemptRequest(context.Background(), func() (interface{}, error) {
+			close(admitted)
+			<-release
+
+			return nil, nil
+		})
+	}()
+
+	<-admitted
+
+	require.Equal(t, float32(1), readSink(t, sink).gauges[metricKey(keyDebugInFlight)].Value,
+		"a held permit must be visible before the limit is reached")
+
+	close(release)
+
+	// The decrement is deferred, so it lands after the handler returns.
+	require.Eventually(t, func() bool {
+		return readSink(t, sink).gauges[metricKey(keyDebugInFlight)].Value == 0
+	}, 5*time.Second, time.Millisecond, "the depth never fell back to zero")
+}
+
+// cachedBlockAt puts a block of nTxs transactions at height num into the store,
+// with nReceipts receipts to go with it.
+func cachedBlockAt(store *mockBlockStore, num uint64, nTxs, nReceipts int) {
+	block, receipts := testCachedBlock(nTxs, nReceipts)
+	block.Header = createTestHeader(num, nil)
+
+	store.add(block)
+
+	store.receipts[block.Hash()] = receipts
+}
+
+// TestMetricsCacheLookups covers every outcome a block-cache lookup has, which
+// is what keeps the hit ratio honest: blocks too small to store are a
+// permanent miss by design, and counting them as one would bury the hit rate
+// under traffic the cache is not meant to serve.
+func TestMetricsCacheLookups(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	const (
+		cacheableBlock      = uint64(10)
+		smallBlock          = uint64(11)
+		mismatchedBlock     = uint64(12)
+		blockThatIsNotThere = uint64(99)
+	)
+
+	store := newMockBlockStore()
+	cachedBlockAt(store, cacheableBlock, 12, 12)
+	cachedBlockAt(store, smallBlock, 2, 2)
+	cachedBlockAt(store, mismatchedBlock, 12, 1)
+
+	cache := initRPCCache(store, hclog.NewNullLogger(), time.Minute, 10)
+
+	// Stored on the first lookup, served from the cache on the second.
+	got, err := cache.getBlockCache(cacheableBlock)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	got, err = cache.getBlockCache(cacheableBlock)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	// Too few transactions to be worth storing, so it will miss again forever.
+	got, err = cache.getBlockCache(smallBlock)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	// Receipts that do not match the block: a fault, not an absence.
+	_, err = cache.getBlockCache(mismatchedBlock)
+	require.ErrorIs(t, err, ErrReceiptsTxsMismatch)
+
+	// No block at that height at all.
+	got, err = cache.getBlockCache(blockThatIsNotThere)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	snap := readSink(t, sink)
+
+	for result, want := range map[string]int{
+		cacheHit:         1,
+		cacheMiss:        1,
+		cacheUncacheable: 1,
+		cacheError:       1,
+		cacheAbsent:      1,
+	} {
+		require.Equal(t, want, count(snap.counters, metricKey(keyCacheLookups, resultLabel(result))),
+			"wrong count for %q lookups", result)
+	}
+}
+
+// TestMetricsHTTPMethodNotAllowed checks a verb the JSON-RPC root does not
+// serve is counted. Nothing recorded these, so a client stuck on the wrong verb
+// was invisible.
+func TestMetricsHTTPMethodNotAllowed(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	j := &JSONRPC{logger: hclog.NewNullLogger(), config: &Config{}}
+
+	w := httptest.NewRecorder()
+	j.handle(w, httptest.NewRequest(http.MethodDelete, "/", nil))
+
+	require.Equal(t, 1, count(readSink(t, sink).counters,
+		metricKey(keyRejected, reasonLabel(rejectHTTPMethod))))
+}
+
+// TestMetricsCORSOriginDenied checks a cross-origin caller the node will not
+// answer for is counted. The request is still served; it is the browser that
+// refuses the response, so this is the only trace the node keeps of it.
+func TestMetricsCORSOriginDenied(t *testing.T) {
+	sink := withMetricsSink(t)
+
+	const allowed = "https://allowed.example"
+
+	served := middlewareFactory(&Config{AccessControlAllowOrigin: []string{allowed}})(
+		http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+	ask := func(origin string) string {
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+
+		w := httptest.NewRecorder()
+		served.ServeHTTP(w, req)
+
+		return w.Header().Get("Access-Control-Allow-Origin")
+	}
+
+	// An allowed origin, and a caller that declared none: neither is a denial.
+	require.Equal(t, allowed, ask(allowed))
+	require.Empty(t, ask(""))
+	require.Zero(t, count(readSink(t, sink).counters, metricKey(keyCORSOriginDenied)))
+
+	require.Empty(t, ask("https://other.example"))
+	require.Equal(t, 1, count(readSink(t, sink).counters, metricKey(keyCORSOriginDenied)))
 }

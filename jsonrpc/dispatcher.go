@@ -362,6 +362,11 @@ func (d *Dispatcher) HandleWs(reqBody []byte, conn wsConn) ([]byte, error) {
 	ctx, cancel := d.newRequestContext(context.Background())
 	defer cancel()
 
+	// Tagged here, once, for everything this request reaches: the batch handler
+	// and handleSingleWs both pass this context down to handleReq, which is
+	// where a dispatched call is counted.
+	ctx = withTransport(ctx, transportWS)
+
 	reqBody = bytes.TrimLeft(reqBody, " \t\r\n")
 
 	// if body begins with [ consider it as a batch request
@@ -416,7 +421,7 @@ func (d *Dispatcher) handleSingleWs(ctx context.Context, req Request, conn wsCon
 		// Subscribe and unsubscribe never reach handleReq, so they are measured
 		// here to keep them out of the blind spot. req.Method is a literal from
 		// this switch, so it is safe as a label.
-		done := d.telemetry.beginRequest(req.Method)
+		done := d.telemetry.beginRequest(ctx, req.Method)
 
 		// if the request method is eth_subscribe we need to create a new filter with ws connection
 		if filterID, err = d.handleSubscribe(req, conn); err == nil {
@@ -427,7 +432,7 @@ func (d *Dispatcher) handleSingleWs(ctx context.Context, req Request, conn wsCon
 	case methodEthUnsubscribe:
 		var ok bool
 
-		done := d.telemetry.beginRequest(req.Method)
+		done := d.telemetry.beginRequest(ctx, req.Method)
 
 		if ok, err = d.handleUnsubscribe(req); err == nil {
 			response = []byte(strconv.FormatBool(ok))
@@ -446,6 +451,8 @@ func (d *Dispatcher) handleSingleWs(ctx context.Context, req Request, conn wsCon
 func (d *Dispatcher) Handle(ctx context.Context, reqBody []byte) ([]byte, error) {
 	ctx, cancel := d.newRequestContext(ctx)
 	defer cancel()
+
+	ctx = withTransport(ctx, transportHTTP)
 
 	x := bytes.TrimLeft(reqBody, " \t\r\n")
 	if len(x) == 0 {
@@ -638,7 +645,7 @@ func (d *Dispatcher) handleReq(ctx context.Context, req Request) (resData []byte
 
 	// Recorded on every exit below, including the param-decode and marshalling
 	// failures, so call volume and latency cover the whole dispatched request.
-	done := d.telemetry.beginRequest(req.Method)
+	done := d.telemetry.beginRequest(ctx, req.Method)
 
 	defer func() { done(len(resData), resErr) }()
 

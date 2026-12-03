@@ -145,6 +145,10 @@ func NewJSONRPC(logger hclog.Logger, config *Config) (*JSONRPC, error) {
 		),
 	}
 
+	// Published before the listener is up, so the node's halt state is a series
+	// from boot rather than from the first probe.
+	startHealthGauge(config.Health)
+
 	// start http server
 	if err := srv.setupHTTP(); err != nil {
 		return nil, err
@@ -246,10 +250,13 @@ func middlewareFactory(config *Config) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
+			allowed := false
 
 			for _, allowedOrigin := range config.AccessControlAllowOrigin {
 				if allowedOrigin == "*" {
 					w.Header().Set("Access-Control-Allow-Origin", "*")
+
+					allowed = true
 
 					break
 				}
@@ -257,8 +264,18 @@ func middlewareFactory(config *Config) func(http.Handler) http.Handler {
 				if allowedOrigin == origin {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 
+					allowed = true
+
 					break
 				}
+			}
+
+			// Only a request that declared an Origin can be refused for it; a
+			// server-to-server caller sends none and is not a cross-origin
+			// client. The default is "*", so this stays at zero unless
+			// --access-control-allow-origins was narrowed.
+			if origin != "" && !allowed {
+				incrCORSOriginDenied()
 			}
 
 			next.ServeHTTP(w, r)
@@ -485,6 +502,7 @@ func (j *JSONRPC) replyWSLimitExceeded(conn *wsWrapper, msgType int, message []b
 
 	if writeErr := conn.WriteMessage(msgType, resp); errors.Is(writeErr, errWSWriteQueueFull) {
 		j.logger.Warn("Closing WS connection, peer is not draining its socket")
+		incrWSEvictions()
 
 		_ = conn.Close()
 	}
@@ -503,6 +521,7 @@ func (j *JSONRPC) handleWs(w http.ResponseWriter, req *http.Request) {
 	// Upgrade the connection to a WS one
 	ws, err := wsUpgrader.Upgrade(w, req, nil)
 	if err != nil {
+		incrWSUpgradeFailed()
 		j.logger.Error(fmt.Sprintf("Unable to upgrade to a WS connection, %s", err.Error()))
 
 		return
@@ -627,6 +646,7 @@ func (j *JSONRPC) handleWs(w http.ResponseWriter, req *http.Request) {
 
 				if writeErr := wrapConn.WriteMessage(msgType, resp); errors.Is(writeErr, errWSWriteQueueFull) {
 					j.logger.Warn("Closing WS connection, peer is not draining its socket")
+					incrWSEvictions()
 
 					_ = wrapConn.Close()
 				}
@@ -651,6 +671,11 @@ func (j *JSONRPC) handle(w http.ResponseWriter, req *http.Request) {
 	case "OPTIONS":
 		// nothing to return
 	default:
+		// Answered with a plain-text body and a 200, which predates this and is
+		// left alone; the request is still one the server refused to dispatch,
+		// which is what the counter says.
+		incrRejected(rejectHTTPMethod)
+
 		_, _ = w.Write([]byte("method " + req.Method + " not allowed"))
 	}
 }

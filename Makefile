@@ -23,6 +23,10 @@ check-lint:
 check-npm:
 	@which npm > /dev/null || (echo "npm is not installed. Please install and try again."; exit 1)
 
+.PHONY: check-promtool
+check-promtool:
+	@which promtool > /dev/null || (echo "promtool is not installed. Install Prometheus (brew install prometheus) and try again."; exit 1)
+
 .PHONY: bindata
 bindata: check-go
 	go-bindata -pkg chain -o ./chain/chain_bindata.go ./chain/chains
@@ -52,6 +56,12 @@ build: check-go check-git
 .PHONY: lint
 lint: check-lint
 	golangci-lint run --config .golangci.yml
+
+.PHONY: check-alerts
+check-alerts: check-promtool
+	promtool check rules observability/alerts/ucl-jsonrpc.rules.yml
+	cd observability/alerts && promtool test rules ucl-jsonrpc.rules.test.yml
+	@./scripts/check-alert-runbooks.sh
 
 .PHONY: generate-bsd-licenses
 generate-bsd-licenses: check-git
@@ -129,6 +139,7 @@ help:
 	@printf "  %-35s - %s\n" "protoc" "Compile Protocol Buffers files"
 	@printf "  %-35s - %s\n" "build" "Build the project"
 	@printf "  %-35s - %s\n" "lint" "Run linters on the codebase"
+	@printf "  %-35s - %s\n" "check-alerts" "Validate Prometheus alert rules and their unit tests"
 	@printf "  %-35s - %s\n" "generate-bsd-licenses" "Generate BSD licenses"
 	@printf "  %-35s - %s\n" "test" "Run unit tests"
 	@printf "  %-35s - %s\n" "fuzz-test" "Run fuzz tests"

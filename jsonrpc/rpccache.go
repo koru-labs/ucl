@@ -37,12 +37,16 @@ func (r *rpcCache) getBlockCache(num uint64) (*blockCache, error) {
 	r.logger.Debug("rpccache", "getBlockCache called with block number", num)
 
 	if item := r.blockCache.Get(num); item != nil {
+		incrCacheLookup(cacheHit)
+
 		return item.Value(), nil
 	}
 
 	// load block
 	block, ok := r.store.GetBlockByNumber(num, true)
 	if !ok {
+		incrCacheLookup(cacheAbsent)
+
 		return nil, nil
 	}
 
@@ -50,10 +54,14 @@ func (r *rpcCache) getBlockCache(num uint64) (*blockCache, error) {
 	receipts, err := r.store.GetReceiptsByHash(num, block.Hash())
 	if err != nil {
 		// block receipts not found
+		incrCacheLookup(cacheError)
+
 		return nil, err
 	}
 
 	if err := checkReceiptsMatchTxs(receipts, block.Transactions); err != nil {
+		incrCacheLookup(cacheError)
+
 		return nil, err
 	}
 
@@ -62,6 +70,8 @@ func (r *rpcCache) getBlockCache(num uint64) (*blockCache, error) {
 
 	// don't cache small blocks, so return at this place with block and receipts
 	if len(block.Transactions) < 10 {
+		incrCacheLookup(cacheUncacheable)
+
 		return retVal, nil
 	}
 
@@ -78,6 +88,7 @@ func (r *rpcCache) getBlockCache(num uint64) (*blockCache, error) {
 	retVal.txHashToIndex = txHashToIndex
 	retVal.logIndex = logIndex
 
+	incrCacheLookup(cacheMiss)
 	r.blockCache.Set(num, retVal, ttlcache.DefaultTTL)
 	r.logger.Debug("rpccache", "added to cache block with number", num)
 

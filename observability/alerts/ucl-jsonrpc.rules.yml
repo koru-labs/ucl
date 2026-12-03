@@ -1,0 +1,783 @@
+---
+# Prometheus recording and alerting rules for the ucl JSON-RPC server.
+#
+# The series these rules read are emitted by jsonrpc/metrics.go and exposed on
+# the /metrics listener that --prometheus <addr:port> starts. A node started
+# without that flag exports nothing at all, which is what UCLRPCMetricsMissing
+# is for.
+#
+# Two things are deployment-specific and have to be set here before use:
+#
+#   1. job="ucl" in the ucl-jsonrpc.availability group. Change it to whatever
+#      your scrape config calls the RPC-serving job. The edge_json_rpc_* names
+#      are unique to ucl, so no other rule needs a job matcher.
+#   2. The ucl-jsonrpc.config group below, whose four values must match the
+#      limit flags the fleet runs with. They are recorded as label-less series
+#      so every utilization rule joins against one editable number.
+#   3. The runbook_url annotations, if your runbooks live somewhere other than
+#      docs/docs/operate/rpc-alerting.md in this repository.
+#
+# The rules assume a scrape interval of 15s or finer: every rate() and
+# histogram_quantile() here uses a 5m window, which needs at least four
+# samples to be meaningful.
+#
+# Validate after editing:  make check-alerts
+
+groups:
+  # Configured capacity, mirrored from the server flags. Keep in sync with the
+  # values in command/server/config/config.go, or with your own overrides.
+  - name: ucl-jsonrpc.config
+    interval: 1m
+    rules:
+      # --json-rpc-ws-max-connections (DefaultJSONRPCWSMaxConnections)
+      - record: ucl:jsonrpc_ws_max_connections:config
+        expr: vector(1024)
+
+      # --json-rpc-filter-limit (DefaultJSONRPCFilterLimit)
+      - record: ucl:jsonrpc_filter_limit:config
+        expr: vector(10000)
+
+      # --json-rpc-ws-max-in-flight (DefaultJSONRPCWSMaxInFlight). Not a
+      # utilization rule: the websocket limiter's current depth is not
+      # exported, only its rejections, so this is here for dashboards.
+      - record: ucl:jsonrpc_ws_max_in_flight:config
+        expr: vector(256)
+
+      # --concurrent-requests-debug (DefaultConcurrentRequestsDebug)
+      - record: ucl:jsonrpc_debug_concurrency_limit:config
+        expr: vector(32)
+
+      # Alert threshold, not a server limit: the HTTP side has no concurrency
+      # cap, so this is the in-flight depth you consider abnormal fleet-wide.
+      - record: ucl:jsonrpc_in_flight_high:config
+        expr: vector(256)
+
+  - name: ucl-jsonrpc.recording
+    interval: 30s
+    rules:
+      # Call rate per node and method. Also the traffic guard every ratio
+      # alert divides by, so a method serving nothing cannot page anyone.
+      - record: ucl:jsonrpc_requests:rate5m
+        expr: sum by (job, instance, method) (rate(edge_json_rpc_request_total[5m]))
+
+      # Error rates split by fault class. The code label is the JSON-RPC error
+      # code, and the classes are not interchangeable:
+      #
+      #   -32603 internal         a bug or a failure on this node
+      #   -32000 timeout          EVM execution or batch deadline exceeded
+      #   -32005 limit exceeded   this node refusing work it cannot do
+      #   -32600 invalid request  catch-all for endpoint-returned errors, which
+      #                           is where reverts and bad transactions land
+      #                           (dispatcher.go wraps any plain error as this)
+      #   -32601 / -32602         unknown method, bad params
+      #
+      # Only the first two say the node is unhealthy. A blanket error ratio is
+      # dominated by -32600 and alerts on client behaviour, so there is no
+      # recording rule for one here.
+      - record: ucl:jsonrpc_internal_errors:rate5m
+        expr: sum by (job, instance, method) (rate(edge_json_rpc_request_errors{code="-32603"}[5m]))
+
+      - record: ucl:jsonrpc_timeout_errors:rate5m
+        expr: sum by (job, instance, method) (rate(edge_json_rpc_request_errors{code="-32000"}[5m]))
+
+      - record: ucl:jsonrpc_limit_errors:rate5m
+        expr: sum by (job, instance, method) (rate(edge_json_rpc_request_errors{code="-32005"}[5m]))
+
+      - record: ucl:jsonrpc_client_errors:rate5m
+        expr: |
+          sum by (job, instance, method) (
+            rate(edge_json_rpc_request_errors{code=~"-32600|-32601|-32602"}[5m])
+          )
+
+      # Fleet p99 per method: buckets summed across nodes first, quantile
+      # after, which is the aggregation a per-node summary could not give.
+      - record: ucl:jsonrpc_request_duration_seconds:p99_5m
+        expr: |
+          histogram_quantile(0.99,
+            sum by (job, method, le) (rate(edge_json_rpc_request_duration_seconds_bucket[5m]))
+          )
+
+      - record: ucl:jsonrpc_request_duration_seconds:p50_5m
+        expr: |
+          histogram_quantile(0.50,
+            sum by (job, method, le) (rate(edge_json_rpc_request_duration_seconds_bucket[5m]))
+          )
+
+      # Share of calls slower than the widest bucket below the 30s request
+      # timeout. Cheaper and steadier than a p99 near the top bucket, where
+      # interpolation across a 10s-to-30s gap says little.
+      - record: ucl:jsonrpc_requests_over_10s:ratio5m
+        expr: |
+          1 - (
+            sum by (job, method) (rate(edge_json_rpc_request_duration_seconds_bucket{le="10"}[5m]))
+            /
+            sum by (job, method) (rate(edge_json_rpc_request_duration_seconds_count[5m]))
+          )
+
+      - record: ucl:jsonrpc_responses_over_2mib:ratio5m
+        expr: |
+          1 - (
+            sum by (job, method) (rate(edge_json_rpc_request_response_size_bytes_bucket{le="2.097152e+06"}[5m]))
+            /
+            sum by (job, method) (rate(edge_json_rpc_request_response_size_bytes_count[5m]))
+          )
+
+      # Rejections, grouped by what the reason means for the operator.
+      # Rejections never reach a method, so they carry no method label.
+      #
+      # capacity: a configured limit is the binding constraint right now.
+      - record: ucl:jsonrpc_rejected_capacity:rate5m
+        expr: |
+          sum by (job, instance, reason) (
+            rate(edge_json_rpc_rejected{reason=~"ws_connection_limit|ws_in_flight_limit|ws_in_flight_limit_per_conn|filter_limit|filter_limit_per_conn|debug_concurrency_limit"}[5m])
+          )
+
+      # client: the caller sent something this node will not accept. Expected
+      # at a low rate on a public endpoint; a spike is abuse or a broken SDK.
+      - record: ucl:jsonrpc_rejected_client:rate5m
+        expr: |
+          sum by (job, instance, reason) (
+            rate(edge_json_rpc_rejected{reason=~"malformed_request|method_not_found|batch_too_long|batch_cost_too_high|body_too_large|ws_frame_too_large|http_method_not_allowed"}[5m])
+          )
+
+      # degraded: work was accepted and then abandoned, which means the node
+      # ran out of time or the response outgrew its cap.
+      - record: ucl:jsonrpc_rejected_degraded:rate5m
+        expr: |
+          sum by (job, instance, reason) (
+            rate(edge_json_rpc_rejected{reason=~"batch_deadline_exceeded|response_too_large"}[5m])
+          )
+
+      - record: ucl:jsonrpc_in_flight:sum
+        expr: sum by (job, instance) (edge_json_rpc_request_in_flight)
+
+      - record: ucl:jsonrpc_ws_connections:utilization
+        expr: |
+          edge_json_rpc_ws_connections / on() group_left() ucl:jsonrpc_ws_max_connections:config
+
+      - record: ucl:jsonrpc_filters_live:utilization
+        expr: |
+          edge_json_rpc_filters_live / on() group_left() ucl:jsonrpc_filter_limit:config
+
+      - record: ucl:jsonrpc_debug_in_flight:utilization
+        expr: |
+          edge_json_rpc_debug_in_flight / on() group_left() ucl:jsonrpc_debug_concurrency_limit:config
+
+      # Traffic and faults per transport. Only the counters carry the transport
+      # label, which is why these aggregate calls and errors and not latency:
+      # splitting the histograms would have cost a series per bucket per method.
+      #
+      # Summed per job rather than per instance: a websocket client stays on the
+      # connection it got, so one node's websocket traffic going quiet is
+      # ordinary, and the question these answer is a fleet-level one.
+      - record: ucl:jsonrpc_requests_by_transport:rate5m
+        expr: sum by (job, transport) (rate(edge_json_rpc_request_total[5m]))
+
+      # The two fault classes only, for the same reason the per-method error
+      # rules split them: -32600 is dominated by reverts and bad input, and a
+      # blanket ratio would alert on client behaviour.
+      - record: ucl:jsonrpc_faults_by_transport:rate5m
+        expr: |
+          sum by (job, transport) (
+            rate(edge_json_rpc_request_errors{code=~"-32603|-32000"}[5m])
+          )
+
+      # Websocket subscriptions ended without the client asking, by cause. Both
+      # causes are counted at the removal, so a peer evicted mid-flush appears
+      # once, under queue_overflow.
+      - record: ucl:jsonrpc_ws_subscriptions_dropped:rate5m
+        expr: |
+          sum by (job, instance, cause) (rate(edge_json_rpc_ws_subscriptions_dropped[5m]))
+
+      - record: ucl:jsonrpc_ws_evictions:rate5m
+        expr: sum by (job, instance) (rate(edge_json_rpc_ws_evictions[5m]))
+
+      - record: ucl:jsonrpc_ws_upgrade_failed:rate5m
+        expr: sum by (job, instance) (rate(edge_json_rpc_ws_upgrade_failed[5m]))
+
+      # Block-cache effectiveness. Only hit and miss are in the denominator:
+      # blocks under ten transactions are never stored (result="uncacheable"),
+      # so counting them would make this a measure of how full the chain's
+      # blocks are rather than of whether the cache is working.
+      - record: ucl:jsonrpc_cache_hits:ratio5m
+        expr: |
+          sum by (job, instance) (rate(edge_json_rpc_cache_block_lookups{result="hit"}[5m]))
+          /
+          sum by (job, instance) (rate(edge_json_rpc_cache_block_lookups{result=~"hit|miss"}[5m]))
+
+      - record: ucl:jsonrpc_cache_lookups:rate5m
+        expr: |
+          sum by (job, instance) (rate(edge_json_rpc_cache_block_lookups{result=~"hit|miss"}[5m]))
+
+      # Receipts that are missing or do not match their block. Storage trouble,
+      # not a cache property, and the cache is where it surfaces first.
+      - record: ucl:jsonrpc_cache_errors:rate5m
+        expr: |
+          sum by (job, instance) (rate(edge_json_rpc_cache_block_lookups{result="error"}[5m]))
+
+      - record: ucl:jsonrpc_cors_origin_denied:rate5m
+        expr: sum by (job, instance) (rate(edge_json_rpc_cors_origin_denied[5m]))
+
+  # Is anyone home. These are the only rules with a job matcher.
+  - name: ucl-jsonrpc.availability
+    rules:
+      - alert: UCLRPCTargetDown
+        expr: up{job="ucl"} == 0
+        for: 5m
+        labels:
+          severity: critical
+          component: jsonrpc
+        annotations:
+          summary: ucl node {{ $labels.instance }} is not being scraped
+          description: >-
+            Prometheus has not scraped {{ $labels.instance }} for 5 minutes. Every
+            other RPC alert is blind on this node until it comes back.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpctargetdown
+
+      # A node can be up and export no RPC series at all: --prometheus unset
+      # exports nothing, and the per-method series are created lazily on first
+      # call, so a node that has served no RPC traffic since boot looks the
+      # same. Scope this to the RPC-serving job only, or it fires for every
+      # validator that does not expose RPC.
+      - alert: UCLRPCMetricsMissing
+        expr: |
+          up{job="ucl"} == 1
+            unless on (job, instance) count by (job, instance) (edge_json_rpc_request_total)
+        for: 30m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: ucl node {{ $labels.instance }} exports no JSON-RPC metrics
+          description: >-
+            {{ $labels.instance }} is scraped but has no edge_json_rpc_request_total
+            series after 30 minutes, so it has either served no RPC call since boot
+            or is not serving RPC at all.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcmetricsmissing
+
+      - alert: UCLRPCNoTraffic
+        expr: |
+          sum(rate(edge_json_rpc_request_total[5m])) == 0
+            and count(up{job="ucl"} == 1) > 0
+        for: 15m
+        labels:
+          severity: critical
+          component: jsonrpc
+        annotations:
+          summary: the ucl fleet is serving no JSON-RPC traffic
+          description: >-
+            No node has served a JSON-RPC call in 15 minutes while at least one is
+            up. Either nothing is reaching the fleet or every node is refusing
+            traffic. Expected during a migration cutover, when /health turns 503 and
+            the load balancer drains the fleet on purpose; silence it then.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcnotraffic
+
+  - name: ucl-jsonrpc.errors
+    rules:
+      # Ratios are guarded by > 0.1 req/s, roughly six calls a minute, so a
+      # method with one call and one failure cannot reach 100% and page.
+      - alert: UCLRPCInternalErrorRateHigh
+        expr: |
+          ucl:jsonrpc_internal_errors:rate5m / ucl:jsonrpc_requests:rate5m > 0.01
+            and ucl:jsonrpc_requests:rate5m > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.method }} is returning internal errors on {{ $labels.instance }}
+          description: >-
+            {{ $labels.method }} has answered more than 1% of calls with -32603 for 10
+            minutes on {{ $labels.instance }} ({{ $value | humanizePercentage }}). An
+            internal error is a fault on this node, not bad input.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcinternalerrorratehigh
+
+      - alert: UCLRPCInternalErrorRateCritical
+        expr: |
+          ucl:jsonrpc_internal_errors:rate5m / ucl:jsonrpc_requests:rate5m > 0.05
+            and ucl:jsonrpc_requests:rate5m > 0.1
+        for: 5m
+        labels:
+          severity: critical
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.method }} is failing internally on {{ $labels.instance }}
+          description: >-
+            More than 5% of {{ $labels.method }} calls on {{ $labels.instance }} have
+            returned -32603 for 5 minutes ({{ $value | humanizePercentage }}).
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcinternalerrorratecritical
+
+      - alert: UCLRPCTimeoutErrorRateHigh
+        expr: |
+          ucl:jsonrpc_timeout_errors:rate5m / ucl:jsonrpc_requests:rate5m > 0.02
+            and ucl:jsonrpc_requests:rate5m > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.method }} is timing out on {{ $labels.instance }}
+          description: >-
+            More than 2% of {{ $labels.method }} calls on {{ $labels.instance }} ended
+            in -32000 for 10 minutes ({{ $value | humanizePercentage }}): EVM
+            execution or a batch deadline ran out.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpctimeouterrorratehigh
+
+      - alert: UCLRPCLimitExceededErrorsHigh
+        expr: |
+          ucl:jsonrpc_limit_errors:rate5m / ucl:jsonrpc_requests:rate5m > 0.02
+            and ucl:jsonrpc_requests:rate5m > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.method }} is refusing work on {{ $labels.instance }}
+          description: >-
+            More than 2% of {{ $labels.method }} calls on {{ $labels.instance }}
+            returned -32005 for 10 minutes ({{ $value | humanizePercentage }}):
+            responses over the cap, or the websocket in-flight limit.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpclimitexceedederrorshigh
+
+  - name: ucl-jsonrpc.latency
+    rules:
+      # 2.5s is a real bucket edge, so the quantile does not have to
+      # interpolate to decide this one.
+      - alert: UCLRPCLatencyP99High
+        expr: |
+          ucl:jsonrpc_request_duration_seconds:p99_5m{method!~"debug_.*"} > 2.5
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: fleet p99 for {{ $labels.method }} is {{ $value | humanizeDuration }}
+          description: >-
+            {{ $labels.method }} has had a fleet p99 above 2.5s for 10 minutes. The
+            request timeout is 30s, so this is on the way to clients giving up.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpclatencyp99high
+
+      - alert: UCLRPCDebugLatencyP99High
+        expr: |
+          ucl:jsonrpc_request_duration_seconds:p99_5m{method=~"debug_.*"} > 10
+        for: 15m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: fleet p99 for {{ $labels.method }} is {{ $value | humanizeDuration }}
+          description: >-
+            Tracing is expected to be slow, but a fleet p99 above 10s for 15 minutes
+            means debug calls are now holding handlers long enough to starve
+            everything else.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcdebuglatencyp99high
+
+      - alert: UCLRPCRequestsNearTimeout
+        expr: ucl:jsonrpc_requests_over_10s:ratio5m > 0.01
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $value | humanizePercentage }} of {{ $labels.method }} calls take over 10s
+          description: >-
+            More than 1% of {{ $labels.method }} calls have taken over 10 seconds for 10
+            minutes, against a 30s request timeout.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcrequestsneartimeout
+
+      - alert: UCLRPCLargeResponses
+        expr: ucl:jsonrpc_responses_over_2mib:ratio5m > 0.01
+        for: 15m
+        labels:
+          severity: info
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $value | humanizePercentage }} of {{ $labels.method }} responses exceed 2 MiB
+          description: >-
+            {{ $labels.method }} has been returning responses over 2 MiB for 15 minutes.
+            Marshalling is where a large response burns its time, and the cap is 25 MiB,
+            past which calls fail as response_too_large.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpclargeresponses
+
+  - name: ucl-jsonrpc.saturation
+    rules:
+      # Any sustained capacity rejection means a configured limit, not the
+      # hardware, is what is turning callers away.
+      - alert: UCLRPCCapacityRejections
+        expr: ucl:jsonrpc_rejected_capacity:rate5m > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is rejecting calls: {{ $labels.reason }}
+          description: >-
+            {{ $labels.instance }} has turned away {{ $labels.reason }} calls at
+            {{ $value | printf "%.2f" }}/s for 10 minutes. A configured limit is the
+            binding constraint; raise it or shed load upstream.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccapacityrejections
+
+      - alert: UCLRPCCapacityRejectionsCritical
+        expr: ucl:jsonrpc_rejected_capacity:rate5m > 1
+        for: 5m
+        labels:
+          severity: critical
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is shedding load: {{ $labels.reason }}
+          description: >-
+            {{ $labels.instance }} has turned away {{ $labels.reason }} calls at
+            {{ $value | printf "%.2f" }}/s for 5 minutes.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccapacityrejectionscritical
+
+      - alert: UCLRPCDegradedRejections
+        expr: ucl:jsonrpc_rejected_degraded:rate5m > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is abandoning accepted work: {{ $labels.reason }}
+          description: >-
+            {{ $labels.instance }} has dropped accepted calls as {{ $labels.reason }} at
+            {{ $value | printf "%.2f" }}/s for 10 minutes: batches are running out of
+            time, or responses are outgrowing the cap.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcdegradedrejections
+
+      - alert: UCLRPCClientRejectionSpike
+        expr: ucl:jsonrpc_rejected_client:rate5m > 20
+        for: 10m
+        labels:
+          severity: info
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is rejecting {{ $labels.reason }} at {{ $value | printf "%.0f" }}/s
+          description: >-
+            Malformed or oversized requests at this rate for 10 minutes are either abuse
+            or one broken client. Nothing is wrong with the node; it is spending CPU on
+            parsing and refusing.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcclientrejectionspike
+
+      - alert: UCLRPCWSConnectionsNearLimit
+        expr: ucl:jsonrpc_ws_connections:utilization > 0.8
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is at {{ $value | humanizePercentage }} of its websocket limit
+          description: >-
+            Open websocket connections on {{ $labels.instance }} have been above 80% of
+            the configured maximum for 10 minutes. At the cap, new connections are
+            refused with a 503 before the upgrade.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwsconnectionsnearlimit
+
+      - alert: UCLRPCWSConnectionsAtLimit
+        expr: ucl:jsonrpc_ws_connections:utilization > 0.95
+        for: 5m
+        labels:
+          severity: critical
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is at {{ $value | humanizePercentage }} of its websocket limit
+          description: >-
+            {{ $labels.instance }} is about to refuse websocket upgrades.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwsconnectionsatlimit
+
+      - alert: UCLRPCFiltersNearLimit
+        expr: ucl:jsonrpc_filters_live:utilization > 0.8
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} holds {{ $value | humanizePercentage }} of its filter limit
+          description: >-
+            Live filters and subscriptions on {{ $labels.instance }} have been above 80%
+            of the node-wide limit for 10 minutes. At the cap, eth_subscribe and
+            eth_newFilter start failing.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcfiltersnearlimit
+
+      # Filters are released when a client unsubscribes or its socket drops, so
+      # a count that only ever climbs is a leak rather than demand.
+      - alert: UCLRPCFilterLeak
+        expr: |
+          deriv(edge_json_rpc_filters_live[30m]) > 0
+            and ucl:jsonrpc_filters_live:utilization > 0.5
+        for: 2h
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: live filters on {{ $labels.instance }} only grow
+          description: >-
+            The live filter count on {{ $labels.instance }} has risen without falling for
+            2 hours and is past half the limit. Either subscriptions are not being
+            released on disconnect, or one client is installing filters in a loop.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcfilterleak
+
+      - alert: UCLRPCInFlightHigh
+        expr: |
+          ucl:jsonrpc_in_flight:sum > on() group_left() ucl:jsonrpc_in_flight_high:config
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} has {{ $value | printf "%.0f" }} calls in flight
+          description: >-
+            In-flight depth on {{ $labels.instance }} has stayed above the configured
+            threshold for 10 minutes. The HTTP side has no concurrency cap, so depth is
+            the only warning before the node runs out of memory or sockets.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcinflighthigh
+
+      # The in-flight gauge is decremented by the deferred recorder on every
+      # dispatched call, so depth with no traffic means a handler is wedged (or,
+      # if this outlives a restart, that the gauge itself is stuck).
+      - alert: UCLRPCInFlightStuck
+        expr: |
+          ucl:jsonrpc_in_flight:sum > 0
+            and sum by (job, instance) (rate(edge_json_rpc_request_total[5m])) == 0
+        for: 15m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} has {{ $value | printf "%.0f" }} calls in flight and no traffic
+          description: >-
+            {{ $labels.instance }} reports in-flight requests but has served nothing for
+            15 minutes, far past the 30s request timeout and the 5s debug tracer
+            timeout. A handler is wedged, or the gauge is.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcinflightstuck
+
+  # Halt and health. edge_json_rpc_unhealthy is what GET /health answers: 1 once
+  # the node has halted for the migration to pitau, 0 while it serves. Published
+  # from boot and refreshed every 10s, so it does not depend on anything probing
+  # /health.
+  - name: ucl-jsonrpc.health
+    rules:
+      # One node halted while others are still serving. The two alerts are
+      # mutually exclusive: a cutover takes the whole fleet, and is the one
+      # below.
+      - alert: UCLRPCNodeUnhealthy
+        expr: |
+          edge_json_rpc_unhealthy == 1
+            and on (job) (min by (job) (edge_json_rpc_unhealthy) == 0)
+        for: 2m
+        labels:
+          severity: critical
+          component: jsonrpc
+        annotations:
+          summary: ucl node {{ $labels.instance }} is answering /health with 503
+          description: >-
+            {{ $labels.instance }} reports itself unhealthy while other nodes in the
+            job are still serving, so the load balancer has drained this one alone.
+            It has halted for the migration ahead of the fleet, or its halt rule
+            cannot be evaluated.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcnodeunhealthy
+
+      # Every node reporting is unhealthy, which is what the cutover looks like.
+      # Informational on purpose: it is the expected end state, and the thing to
+      # check is that pitau is answering, not that ucl is.
+      - alert: UCLRPCFleetHalted
+        expr: min by (job) (edge_json_rpc_unhealthy) == 1
+        for: 5m
+        labels:
+          severity: info
+          component: jsonrpc
+        annotations:
+          summary: every ucl node in {{ $labels.job }} has halted
+          description: >-
+            No node in {{ $labels.job }} is answering /health with a 200, so the whole
+            fleet has halted for the migration to pitau and the load balancer has
+            drained it. Expected at the cutover; confirm pitau is serving, and expect
+            UCLRPCNoTraffic alongside this.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcfleethalted
+
+  # Websockets as a transport of their own, rather than as the handful of
+  # ws_* rejection reasons that used to be the only trace of them.
+  - name: ucl-jsonrpc.websockets
+    rules:
+      # A peer whose outbound queue overflowed is dropped rather than buffered
+      # for. One eviction is a slow client; a rate of them is the node failing
+      # to keep up with what its subscriptions produce.
+      - alert: UCLRPCWSPeersEvicted
+        expr: ucl:jsonrpc_ws_evictions:rate5m > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is evicting websocket peers at {{ $value | printf "%.2f" }}/s
+          description: >-
+            Peers on {{ $labels.instance }} are not draining their sockets fast enough
+            and are being dropped with their subscriptions. Either one client cannot
+            keep up with a log subscription, or the node is producing updates faster
+            than the 256-frame per-connection queue can absorb.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwspeersevicted
+
+      # Subscriptions lost because the connection went away. Ordinary at a low
+      # rate, since every client that disconnects passes through here.
+      - alert: UCLRPCWSSubscriptionChurnHigh
+        expr: ucl:jsonrpc_ws_subscriptions_dropped:rate5m{cause="peer_gone"} > 5
+        for: 15m
+        labels:
+          severity: info
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is losing {{ $value | printf "%.1f" }} subscriptions/s to disconnects
+          description: >-
+            Websocket clients on {{ $labels.instance }} are disconnecting and taking
+            their subscriptions with them at this rate for 15 minutes. Compare with
+            edge_json_rpc_ws_connections: churn with a flat connection count is clients
+            reconnecting in a loop, which costs a filter install each time.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwssubscriptionchurnhigh
+
+      # The upgrade is refused before the connection becomes a websocket, so the
+      # client sees a failed connection and no RPC error at all.
+      - alert: UCLRPCWSUpgradeFailures
+        expr: ucl:jsonrpc_ws_upgrade_failed:rate5m > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is failing websocket upgrades at {{ $value | printf "%.2f" }}/s
+          description: >-
+            Requests to /ws on {{ $labels.instance }} are not completing the handshake.
+            A proxy stripping Connection and Upgrade headers is the usual cause; so is
+            a client speaking plain HTTP to the websocket path.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwsupgradefailures
+
+      # The question the transport label exists to answer.
+      - alert: UCLRPCWebsocketTrafficStopped
+        expr: |
+          ucl:jsonrpc_requests_by_transport:rate5m{transport="ws"} == 0
+            and on (job) ucl:jsonrpc_requests_by_transport:rate5m{transport="http"} > 1
+        for: 15m
+        labels:
+          severity: critical
+          component: jsonrpc
+        annotations:
+          summary: the ucl fleet is serving no websocket traffic while HTTP is fine
+          description: >-
+            No websocket call has been served in 15 minutes while HTTP is still carrying
+            over 1 req/s, so the websocket path is broken rather than the fleet being
+            idle. Check /ws through the load balancer: an upgrade that the proxy refuses
+            never reaches a node and shows up here as silence.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwebsockettrafficstopped
+
+      - alert: UCLRPCWebsocketFaultRateHigh
+        expr: |
+          ucl:jsonrpc_faults_by_transport:rate5m{transport="ws"}
+            / ucl:jsonrpc_requests_by_transport:rate5m{transport="ws"} > 0.02
+            and ucl:jsonrpc_requests_by_transport:rate5m{transport="ws"} > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $value | humanizePercentage }} of websocket calls are failing on {{ $labels.job }}
+          description: >-
+            More than 2% of calls arriving over websockets have ended in -32603 or
+            -32000 for 10 minutes. Compare with the same ratio for transport="http": if
+            HTTP is clean, the fault is in the websocket path rather than in the methods
+            being called.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcwebsocketfaultratehigh
+
+  # Internals that used to be visible only once they started refusing work.
+  - name: ucl-jsonrpc.internals
+    rules:
+      - alert: UCLRPCDebugThrottleNearLimit
+        expr: ucl:jsonrpc_debug_in_flight:utilization > 0.8
+        for: 10m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} holds {{ $value | humanizePercentage }} of its debug trace permits
+          description: >-
+            Debug tracing on {{ $labels.instance }} has been running at over 80% of
+            --concurrent-requests-debug for 10 minutes. At the cap, calls wait for a
+            permit and then fail as debug_concurrency_limit, so this is the warning
+            before that starts.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpcdebugthrottlenearlimit
+
+      # Guarded by lookup volume, so an idle node whose one lookup missed cannot
+      # report a 0% hit rate.
+      - alert: UCLRPCCacheHitRateLow
+        expr: |
+          ucl:jsonrpc_cache_hits:ratio5m < 0.5
+            and ucl:jsonrpc_cache_lookups:rate5m > 1
+        for: 15m
+        labels:
+          severity: warning
+          component: jsonrpc
+        annotations:
+          summary: >-
+            block cache on {{ $labels.instance }} is hitting {{ $value | humanizePercentage }} of lookups
+          description: >-
+            Fewer than half the cacheable block lookups on {{ $labels.instance }} are
+            being served from the cache. Every miss reloads the block and its receipts
+            from storage, which is latency on eth_getTransactionReceipt that no other
+            alert attributes to the cache. Either the TTL is too short for the query
+            pattern or the capacity is too small for the range being queried.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccachehitratelow
+
+      # Not a cache problem: the receipts for a block are missing or do not
+      # match it, which the cache is simply the first thing to notice.
+      - alert: UCLRPCCacheReceiptErrors
+        expr: ucl:jsonrpc_cache_errors:rate5m > 0.01
+        for: 10m
+        labels:
+          severity: critical
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} cannot match receipts to blocks
+          description: >-
+            Block-cache lookups on {{ $labels.instance }} are failing because the
+            receipts could not be loaded or do not match the block's transactions. This
+            is storage inconsistency, not a cache fault, and it fails every receipt and
+            log query that touches the affected blocks.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccachereceipterrors
+
+      # Counts a request carrying an Origin this node does not allow. The
+      # request is still served; it is the browser that refuses the response,
+      # so this is the only trace the node keeps of a browser client failing.
+      - alert: UCLRPCCORSOriginDenied
+        expr: ucl:jsonrpc_cors_origin_denied:rate5m > 0.1
+        for: 15m
+        labels:
+          severity: info
+          component: jsonrpc
+        annotations:
+          summary: >-
+            {{ $labels.instance }} is answering {{ $value | printf "%.2f" }}/s of requests from origins it does not allow
+          description: >-
+            Browser clients are reaching {{ $labels.instance }} with an Origin that is
+            not in --access-control-allow-origins, so they will discard the responses.
+            Zero unless that flag was narrowed from its "*" default: either the
+            allowlist is missing an origin or something is calling the endpoint from a
+            page it should not.
+          runbook_url: https://github.com/koru-labs/ucl/blob/main/docs/docs/operate/rpc-alerting.md#uclrpccorsorigindenied

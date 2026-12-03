@@ -741,10 +741,20 @@ func (f *FilterManager) RemoveFilterByWs(ws wsConn) {
 	f.Lock()
 	defer f.Unlock()
 
+	dropped := 0
+
 	// GetFilterIDs returns a snapshot, so removing from the set while iterating is safe
 	for _, id := range ws.GetFilterIDs() {
-		f.removeFilterByID(id)
+		if f.removeFilterByID(id) {
+			dropped++
+		}
 	}
+
+	// The read loop reaches here when the connection has gone, whether the peer
+	// closed it or we evicted it. A filter flushWsFilters has already taken is
+	// no longer in the set, so an eviction is counted there, under its own
+	// cause, and not again here.
+	incrWSSubscriptionsDropped(causePeerGone, dropped)
 }
 
 // RefreshFilterTimeouts pushes back the expiry of every filter owned by the connection. It is
@@ -970,6 +980,13 @@ func (f *FilterManager) processTxEvent(evnt *proto.TxPoolEvent) {
 	}
 }
 
+// closedFilter is a subscription the flush found dead, and why, so the cause
+// survives the gap between noticing it and removing it under the write lock.
+type closedFilter struct {
+	id    string
+	cause string
+}
+
 // flushWsFilters make each filters with web socket connection write the updates to web socket stream
 // flushWsFilters also removes the filters if flushWsFilters notices the connection is closed
 func (f *FilterManager) flushWsFilters(subType subscriptionType) error {
@@ -990,7 +1007,7 @@ func (f *FilterManager) flushWsFilters(subType subscriptionType) error {
 
 	f.RUnlock()
 
-	closedFilterIDs := make([]string, 0)
+	closedFilters := make([]closedFilter, 0)
 
 	for id, filter := range wsFilters {
 		if flushErr := filter.sendUpdates(); flushErr != nil {
@@ -999,14 +1016,20 @@ func (f *FilterManager) flushWsFilters(subType subscriptionType) error {
 			if errors.Is(flushErr, websocket.ErrCloseSent) ||
 				errors.Is(flushErr, net.ErrClosed) ||
 				errors.Is(flushErr, errWSWriteQueueFull) {
-				closedFilterIDs = append(closedFilterIDs, id)
+				cause := causePeerGone
 
 				f.logger.Warn(fmt.Sprintf("Subscription %s has been closed", id))
 
 				// Drop the peer instead of keeping a subscription-less connection alive
 				if errors.Is(flushErr, errWSWriteQueueFull) {
+					cause = causeQueueOverflow
+
+					incrWSEvictions()
+
 					_ = filter.getFilterBase().ws.Close()
 				}
+
+				closedFilters = append(closedFilters, closedFilter{id: id, cause: cause})
 
 				continue
 			}
@@ -1016,14 +1039,21 @@ func (f *FilterManager) flushWsFilters(subType subscriptionType) error {
 	}
 
 	// remove filters with closed web socket connections from FilterManager
-	if len(closedFilterIDs) > 0 {
+	if len(closedFilters) > 0 {
 		f.Lock()
-		for _, id := range closedFilterIDs {
-			f.removeFilterByID(id)
+		for _, closed := range closedFilters {
+			// Counted only where the removal is the one that took the filter.
+			// The Close above unblocks the connection's read loop, which calls
+			// RemoveFilterByWs and counts whatever it gets there, so counting
+			// the intent rather than the removal would count a racing eviction
+			// twice.
+			if f.removeFilterByID(closed.id) {
+				incrWSSubscriptionsDropped(closed.cause, 1)
+			}
 		}
 		f.Unlock()
 
-		f.logger.Info(fmt.Sprintf("Removed %d filters due to closed connections", len(closedFilterIDs)))
+		f.logger.Info(fmt.Sprintf("Removed %d filters due to closed connections", len(closedFilters)))
 	}
 
 	return nil
